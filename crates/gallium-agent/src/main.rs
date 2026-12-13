@@ -203,6 +203,34 @@ struct EnvConfig {
     listen: Option<String>,
 }
 
+/// Resolve a setting that belongs to one particular model file — its vision
+/// projector, its tokenizer. The env var wins as usual; the config's value is
+/// used only if the config's own model is the one being loaded. When
+/// `MODEL_PATH` replaced it, the config value is dropped, with a warning naming
+/// the env var that would supply one for the new model.
+fn model_paired(
+    from_env: Option<String>,
+    from_config: Option<String>,
+    model_overridden: bool,
+    config_key: &str,
+    env_key: &str,
+) -> Option<String> {
+    if from_env.is_some() {
+        return from_env;
+    }
+    match from_config {
+        Some(p) if model_overridden => {
+            eprintln!(
+                "Warning: ignoring config `{config_key} = \"{p}\"` — it belongs to the \
+                 config's modelPath, which MODEL_PATH replaced. Set {env_key} to pair \
+                 one with the new model."
+            );
+            None
+        }
+        other => other,
+    }
+}
+
 impl EnvConfig {
     /// Resolve settings from env vars layered over an optional config file.
     /// `config_dir` is the directory of the config file, used to resolve its
@@ -257,25 +285,40 @@ impl EnvConfig {
 
         // An env `MODEL_PATH` is a runtime override (cwd-relative, left as-is);
         // a config `modelPath` is resolved relative to the config file's dir.
-        let model_path = env("MODEL_PATH").or_else(|| {
+        let env_model = env("MODEL_PATH");
+        let model_overridden = env_model.is_some();
+        let model_path = env_model.or_else(|| {
             llm.model_path
                 .map(|p| config::resolve_model_path(config_dir, p))
         });
 
-        // The projector travels with the model, so it resolves exactly like one.
-        let mmproj_path = env("MMPROJ_PATH").or_else(|| {
+        // The projector travels with the model, so it resolves exactly like one
+        // — and a config's projector belongs to the config's model. When
+        // `MODEL_PATH` swaps the model out, the config's `mmprojPath` is for a
+        // model that is no longer being loaded, and pairing it with the new one
+        // fails the load (a projector's embedding width is the model's).
+        let mmproj_path = model_paired(
+            env("MMPROJ_PATH"),
             llm.mmproj_path
-                .map(|p| config::resolve_model_path(config_dir, p))
-        });
+                .map(|p| config::resolve_model_path(config_dir, p)),
+            model_overridden,
+            "mmprojPath",
+            "MMPROJ_PATH",
+        );
 
         // Same shape, and the same reason the env var wins: it is the runtime
         // override. `GALLIUM_TOKENIZER_REPO` keeps its name — it has only ever
         // meant a repo, and renaming a documented variable to match a new
-        // config key would break every script that sets it.
-        let tokenizer_path = env("GALLIUM_TOKENIZER_REPO").or_else(|| {
+        // config key would break every script that sets it. A tokenizer is as
+        // much the model's as a projector is, so it follows the same rule.
+        let tokenizer_path = model_paired(
+            env("GALLIUM_TOKENIZER_REPO"),
             llm.tokenizer_path
-                .map(|p| config::resolve_tokenizer_path(config_dir, p))
-        });
+                .map(|p| config::resolve_tokenizer_path(config_dir, p)),
+            model_overridden,
+            "tokenizerPath",
+            "GALLIUM_TOKENIZER_REPO",
+        );
 
         // Left unresolved on purpose. A window the user did not name is one the
         // *model* may know — `LlmProvider::context_window` reads it out of the
@@ -1086,9 +1129,7 @@ fn run_repl(config: EnvConfig, config_path: Option<PathBuf>) {
             tool_registry.visibility().hide(&name, &description);
         }
         if hidden > 0 {
-            tracing::info!(
-                "Deferring {hidden} tool(s) behind ToolSearch (`[agent] deferTools`)"
-            );
+            tracing::info!("Deferring {hidden} tool(s) behind ToolSearch (`[agent] deferTools`)");
             let visibility = std::sync::Arc::clone(tool_registry.visibility());
             tool_registry.register_replacing(Box::new(
                 gallium_agent::tool_search::ToolSearchTool::new(visibility),
@@ -1392,7 +1433,47 @@ fn run_repl(config: EnvConfig, config_path: Option<PathBuf>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_turn, Turn};
+    use super::{model_paired, read_turn, Turn};
+
+    fn paired(env: Option<&str>, cfg: Option<&str>, overridden: bool) -> Option<String> {
+        model_paired(
+            env.map(String::from),
+            cfg.map(String::from),
+            overridden,
+            "mmprojPath",
+            "MMPROJ_PATH",
+        )
+    }
+
+    /// A config's projector rides with the config's own model.
+    #[test]
+    fn a_config_projector_applies_to_the_config_model() {
+        assert_eq!(
+            paired(None, Some("p.gguf"), false).as_deref(),
+            Some("p.gguf")
+        );
+    }
+
+    /// `MODEL_PATH` swapping the model drops the config's projector, which was
+    /// built for a model no longer being loaded (a klein `[appserver.env]`
+    /// naming gpt-oss over a `~/.config/gallium` config for Qwen).
+    #[test]
+    fn a_model_override_drops_the_config_projector() {
+        assert_eq!(paired(None, Some("p.gguf"), true), None);
+    }
+
+    /// An env projector is the operator pairing one explicitly, override or not.
+    #[test]
+    fn an_env_projector_always_wins() {
+        assert_eq!(
+            paired(Some("e.gguf"), Some("p.gguf"), true).as_deref(),
+            Some("e.gguf")
+        );
+        assert_eq!(
+            paired(Some("e.gguf"), None, false).as_deref(),
+            Some("e.gguf")
+        );
+    }
 
     fn turns(input: &str) -> Vec<Turn> {
         let mut r = std::io::Cursor::new(input.as_bytes());
