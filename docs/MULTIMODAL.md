@@ -99,6 +99,14 @@ shapes `modelPath` accepts work here: an `hf:ORG/REPO[@REV]/file.gguf` spec that
 downloads into the HF cache, or a local path (resolved against the config file's
 own directory).
 
+A config's `mmprojPath` belongs to that config's `modelPath`. When `MODEL_PATH`
+replaces the model, the config's projector is dropped with a warning, because it
+was built for a model that is no longer loading and would fail the load. Set
+`MMPROJ_PATH` beside `MODEL_PATH` to pair a projector with the new model.
+`tokenizerPath` / `GALLIUM_TOKENIZER_REPO` follow the same rule. This bites a
+client that sets `MODEL_PATH` for a spawned server (klein's `[appserver.env]`)
+over a `~/.config/gallium/config.toml` written for a different model.
+
 Absent `mmprojPath`, the backend is text-only however capable the model is — the
 main model GGUF carries no multimodal weights at all.
 
